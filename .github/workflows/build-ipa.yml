@@ -5,19 +5,26 @@ on:
   push:
     branches:
       - main
+
   workflow_dispatch:
+    inputs:
+      configuration:
+        description: Build Configuration
+        required: true
+        type: choice
+        options:
+          - Release
+          - Debug
+        default: Release
 
 permissions:
   contents: write
-
-concurrency:
-  group: unsigned-ipa-${{ github.ref }}
-  cancel-in-progress: true
 
 env:
   PROJECT_PATH: ThreeOneOSFive.xcodeproj
   TARGET_NAME: "3105"
   APP_NAME: "3105"
+  BUILD_CONFIGURATION: ${{ github.event.inputs.configuration || 'Release' }}
 
 jobs:
   build:
@@ -25,26 +32,47 @@ jobs:
     runs-on: macos-15
 
     steps:
+
+      # 1. Download repository
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: refs/heads/main
           fetch-depth: 0
 
-      - name: Verify project
+      # 2. Extract source ZIP if project is not already present
+      - name: Unpack source ZIP
         run: |
-          pwd
-          git branch --show-current
-          git log -1 --oneline
+          set -e
 
           if [ ! -d "$PROJECT_PATH" ]; then
-            echo "ERROR: Project not found"
-            ls -la
+            if [ -f "src.zip" ]; then
+              echo "Extracting src.zip..."
+              unzip -o src.zip -d .
+            else
+              echo "ERROR: Project and src.zip not found"
+              ls -la
+              exit 1
+            fi
+          fi
+
+          if [ ! -d "$PROJECT_PATH" ]; then
+            echo "ERROR: Xcode project not found after extraction"
+            find . -name "*.xcodeproj" -print
             exit 1
           fi
 
+          echo "Project found:"
+          ls -la "$PROJECT_PATH"
+
+      # 3. Select Xcode
       - name: Select Xcode
         run: |
+          set -e
+
+          echo "Available Xcode versions:"
+          ls -d /Applications/Xcode*.app || true
+
           for XCODE in \
             /Applications/Xcode_16.4.app \
             /Applications/Xcode_16.3.app \
@@ -58,17 +86,30 @@ jobs:
             fi
           done
 
+          echo "Selected Xcode:"
           xcode-select -p
           xcodebuild -version
+          xcodebuild -showsdks
 
+      # 4. Check project configuration
+      - name: Check Xcode project
+        run: |
+          set -e
+
+          xcodebuild -list -project "$PROJECT_PATH"
+
+      # 5. Build unsigned application
       - name: Build Unsigned App
         run: |
           set -o pipefail
 
+          rm -rf DerivedData
+          mkdir -p build
+
           xcodebuild clean build \
             -project "$PROJECT_PATH" \
             -target "$TARGET_NAME" \
-            -configuration Release \
+            -configuration "$BUILD_CONFIGURATION" \
             -sdk iphoneos \
             -derivedDataPath "$PWD/DerivedData" \
             ARCHS=arm64 \
@@ -76,45 +117,61 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            | tee build.log
+            | tee build/build.log
 
+      # 6. Create IPA
       - name: Package Unsigned IPA
         run: |
           set -e
 
-          APP_PATH="$PWD/DerivedData/Build/Products/Release-iphoneos/${APP_NAME}.app"
+          APP_PATH="$PWD/DerivedData/Build/Products/${BUILD_CONFIGURATION}-iphoneos/${APP_NAME}.app"
+
+          echo "Searching for built app..."
+          find "$PWD/DerivedData/Build/Products" \
+            -maxdepth 4 -name "*.app" -print
 
           if [ ! -d "$APP_PATH" ]; then
-            echo "ERROR: App not found"
-            find "$PWD/DerivedData/Build/Products" -name "*.app"
+            echo "ERROR: Built app not found: $APP_PATH"
             exit 1
           fi
 
+          rm -rf build_ipa
           mkdir -p build_ipa/Payload
+
           cp -R "$APP_PATH" build_ipa/Payload/
 
+          # Remove signing metadata
           rm -rf "build_ipa/Payload/${APP_NAME}.app/_CodeSignature"
           rm -f "build_ipa/Payload/${APP_NAME}.app/embedded.mobileprovision"
 
           cd build_ipa
+
           zip -r "${APP_NAME}-unsigned.ipa" Payload
 
+          echo "IPA successfully packaged:"
+          ls -lh "${APP_NAME}-unsigned.ipa"
+
+      # 7. Upload IPA artifact
       - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: unsigned-ipa
+          name: Debby-Unsigned-IPA
           path: build_ipa/${{ env.APP_NAME }}-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload IPA to Release
+      # 8. Create GitHub Release
+      - name: Upload IPA to GitHub Release
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="unsigned-ipa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          set -e
 
-          gh release create "$TAG" \
-            "build_ipa/${APP_NAME}-unsigned.ipa" \
-            --title "Unsigned IPA Build ${GITHUB_RUN_NUMBER}" \
+          TAG="unsigned-ipa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          FILE="build_ipa/${APP_NAME}-unsigned.ipa"
+
+          gh release create "$TAG" "$FILE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Debby Unsigned IPA ${GITHUB_RUN_NUMBER}" \
             --notes "Automatically generated unsigned IPA."
