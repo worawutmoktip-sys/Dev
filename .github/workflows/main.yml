@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       configuration:
-        description: "Build configuration"
+        description: "Build configuration (Release or Debug)"
         required: true
         default: "Release"
         type: choice
@@ -20,45 +20,47 @@ permissions:
 
 env:
   PROJECT_PATH: "ThreeOneOSFive.xcodeproj"
-  SCHEME_NAME: "3105"
-  APP_NAME: "3105"
+  TARGET_NAME: "3105"
+  APP_NAME: "Debby"
 
 jobs:
-  build:
+  build-unsigned-ipa:
     runs-on: macos-15
+
     steps:
-      - name: Checkout (manual, no actions/)
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Unpack source zip
+        run: unzip -o src.zip -d .
+
+      - name: Select Xcode
         run: |
-          git init
-          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth 1 origin "${GITHUB_SHA}"
-          git checkout FETCH_HEAD
+          for v in Xcode_16.4.app Xcode_16.3.app Xcode_16.2.app Xcode_16.1.app Xcode.app; do
+            if [ -d "/Applications/$v" ]; then
+              sudo xcode-select -s "/Applications/$v/Contents/Developer" && break
+            fi
+          done
+          xcodebuild -version
 
       - name: Build Unsigned .app
         run: |
           CONFIG="${{ github.event.inputs.configuration || 'Release' }}"
-          DERIVED_DATA="$RUNNER_TEMP/DerivedData"
-
-          if [[ "${{ env.PROJECT_PATH }}" == *.xcworkspace ]]; then
-            BUILD_TARGET=(-workspace "${{ env.PROJECT_PATH }}")
-          else
-            BUILD_TARGET=(-project "${{ env.PROJECT_PATH }}")
-          fi
 
           xcodebuild clean build \
-            "${BUILD_TARGET[@]}" \
-            -scheme "${{ env.SCHEME_NAME }}" \
+            -project "$PROJECT_PATH" \
+            -target "$TARGET_NAME" \
             -configuration "$CONFIG" \
             -sdk iphoneos \
-            -destination "generic/platform=iOS" \
-            -derivedDataPath "$DERIVED_DATA" \
             ARCHS="arm64" \
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="-" \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            SYMROOT=build
 
-          APP_PATH=$(find "$DERIVED_DATA/Build/Products/${CONFIG}-iphoneos" -maxdepth 1 -name "*.app" | head -n 1)
+          APP_PATH=$(find build/"$CONFIG"-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
           echo "Found app at: $APP_PATH"
           test -n "$APP_PATH"
 
@@ -72,11 +74,18 @@ jobs:
 
           zip -qry "build_ipa/${APP_NAME}-unsigned.ipa" Payload
 
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-ipa
+          path: build_ipa/*.ipa
+          retention-days: 7
+
       - name: Upload IPA to Release
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           TAG="ipa-${GITHUB_RUN_NUMBER}"
           gh release create "$TAG" "build_ipa/${APP_NAME}-unsigned.ipa" \
             --title "$TAG" \
-            --notes "Unsigned IPA build ${GITHUB_RUN_NUMBER}"
+            --notes "Debby unsigned IPA build ${GITHUB_RUN_NUMBER}"
+        env:
+          GH_TOKEN: ${{ github.token }}
